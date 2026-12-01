@@ -96,7 +96,10 @@ matchRouter.post("/", async (req, res) => {
     if (!createdMatch) {
       throw new Error("Match insert returned no row.");
     }
-
+    
+    if (res.app.locals.broadcastMatchCreated){
+        res.app.locals.broadcastMatchCreated(createdMatch);
+    }
     // Return the newly created match with the HTTP 201 Created status.
     return res.status(201).json({ data: createdMatch });
   } catch (error) {
