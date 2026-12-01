@@ -32,8 +32,18 @@ export const createMatchSchema = z
     awayTeam: z.string().min(1),
     startTime: isoDateTimeSchema,
     endTime: isoDateTimeSchema,
-    homeScore: z.coerce.number().int().nonnegative().optional(),
-    awayScore: z.coerce.number().int().nonnegative().optional(),
+    homeScore: z.coerce
+      .number()
+      .int()
+      .nonnegative()
+      .max(2_147_483_647)
+      .optional(),
+    awayScore: z.coerce
+      .number()
+      .int()
+      .nonnegative()
+      .max(2_147_483_647)
+      .optional(),
   })
   // Reject time ranges whose end is not strictly later than their start.
   .superRefine((match, ctx) => {
@@ -55,6 +65,6 @@ export const createMatchSchema = z
 
 // Validate a score update, requiring both values to be non-negative integers.
 export const updateScoreSchema = z.object({
-  homeScore: z.coerce.number().int().nonnegative(),
-  awayScore: z.coerce.number().int().nonnegative(),
+  homeScore: z.coerce.number().int().nonnegative().max(2_147_483_647),
+  awayScore: z.coerce.number().int().nonnegative().max(2_147_483_647),
 });
