@@ -51,6 +51,13 @@ export function securityMiddleware() {
         try {
             // Evaluate this request against the configured Arcjet rules.
             const decision = await httpArcjet.protect(req);
+            // Fail closed when Arcjet could not produce a security verdict.
+            if (decision.isErrored()) {
+                console.error("Arcjet returned an error for an HTTP request.");
+                res.status(503).json({ error: "Security check unavailable" });
+                return;
+            }
+
             if (decision.isDenied()) {
                 // Use HTTP 429 for rate limits and 403 for other denials.
                 if (decision.reason.isRateLimit()) {
