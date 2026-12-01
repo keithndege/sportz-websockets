@@ -1,7 +1,9 @@
-// Import Node's HTTP server type so WebSocketServer is attached to the Express server.
-import type { Server as HttpServer } from "node:http";
+// Import Node HTTP types for the shared server and WebSocket upgrade request.
+import type { IncomingMessage, Server as HttpServer } from "node:http";
 // Import WebSocket classes and the server implementation from the ws package.
 import { WebSocket, WebSocketServer } from "ws";
+// Import Arcjet rules for protecting incoming WebSocket upgrade requests.
+import { wsArcjet } from "../arcjet.js";
 
 // Limit the number of open subscribers and the outbound bytes queued per socket.
 const MAX_WEB_SOCKET_CLIENTS = 100;
@@ -56,10 +58,30 @@ export function attachWebSocketServer(server: HttpServer) {
     maxPayload: 1024 * 1024,
   });
 
-  // Reject additional subscribers once the process-level connection limit is reached.
-  wss.on("connection", (socket: LiveSocket) => {
+  // Handle new connections and enforce a process-level subscriber limit.
+  wss.on("connection", async (socket: LiveSocket, req: IncomingMessage) => {
+    // Close excess connections before running security checks.
     if (wss.clients.size > MAX_WEB_SOCKET_CLIENTS) {
       socket.close(1013, "Server is at its WebSocket connection limit");
+      return;
+    }
+
+    // Evaluate the HTTP upgrade request against WebSocket-specific Arcjet rules.
+    try {
+      const decision = await wsArcjet.protect(req);
+      if (decision.isDenied()) {
+        // Close rate-limited connections with a retryable status code.
+        const code = decision.reason.isRateLimit() ? 1013 : 1008;
+        const reason = decision.reason.isRateLimit()
+          ? "Rate limit exceeded"
+          : "Access denied by Arcjet";
+        socket.close(code, reason);
+        return;
+      }
+    } catch (error) {
+      // Log Arcjet failures and reject the connection instead of bypassing protection.
+      console.error("WebSocket Arcjet error:", error);
+      socket.close(1011, "Server security error");
       return;
     }
 
@@ -105,6 +127,6 @@ export function attachWebSocketServer(server: HttpServer) {
     broadcast(wss, { type: "match_created", data: match });
   }
 
-  // Return only the API needed by route handlers and stop the server on close if needed.
+  // Expose the match-created broadcaster to HTTP route handlers.
   return { broadcastMatchCreated };
 }
