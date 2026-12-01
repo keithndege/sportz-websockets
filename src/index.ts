@@ -1,26 +1,50 @@
-// Import the Express framework to create and configure the web server.
+// Import Express to create and configure the HTTP application.
 import express from "express";
+// Import Node's HTTP module so Express and WebSockets share one server.
+import http from "node:http";
+
 // Import the router that handles match-related API requests.
 import { matchRouter } from "./routes/matches.js";
-// Create an Express application instance for defining middleware and routes.
-const app = express();
-// Define the network port on which the server will accept requests.
-const port = 8000;
+// Import the helper that attaches the WebSocket server to the HTTP server.
+import { attachWebSocketServer } from "./ws/server.js";
 
-// Enable built-in JSON body parsing for incoming HTTP requests.
+// Create the Express application instance.
+const app = express();
+
+// Read the listening port from the environment or use 5000 for local development.
+const PORT = Number(process.env.PORT || 5000);
+// Read the listening address or bind to all interfaces locally.
+const HOST = process.env.HOST || "0.0.0.0";
+
+// Parse incoming JSON request bodies before route handlers run.
 app.use(express.json());
 
-// Register a GET route that responds to requests for the root URL.
+// Create one HTTP server that both Express and WebSocketServer can use.
+const server = http.createServer(app);
+
+// Register the root endpoint.
 app.get("/", (req, res) => {
-  // Send a plain text greeting in the HTTP response for the root route.
-  res.send("Hello from the Sportz server!");
+  // Return a plain-text greeting from the application.
+  return res.send("Hello from the Sportz server!");
 });
 
-// Mount all match routes under the /matches URL prefix.
-app.use('/matches', matchRouter);
+// Mount match routes below the /matches URL prefix.
+app.use("/matches", matchRouter);
 
-// Start listening for incoming connections on the configured port.
-app.listen(port, () => {
-  // Log the local server address once the server has started successfully.
-  console.log(`Server listening at http://localhost:${port}`);
+// Attach WebSockets to the shared HTTP server.
+const { broadcastMatchCreated } = attachWebSocketServer(server);
+
+// Expose the broadcast function to route handlers through Express app locals.
+app.locals.broadcastMatchCreated = broadcastMatchCreated;
+
+// Start only the shared HTTP server, which also serves WebSocket upgrades.
+server.listen(PORT, HOST, () => {
+  // Build a browser-friendly HTTP URL for logging.
+  const baseUrl =
+    HOST === "0.0.0.0" ? `http://localhost:${PORT}` : `http://${HOST}:${PORT}`;
+
+  // Report the HTTP server address.
+  console.log(`Server is running on ${baseUrl}`);
+  // Report the WebSocket endpoint address.
+  console.log(`WebSocket Server is running on ws://localhost:${PORT}/ws`);
 });
