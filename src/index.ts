@@ -7,6 +7,7 @@ import http from "node:http";
 import { matchRouter } from "./routes/matches.js";
 // Import the helper that attaches the WebSocket server to the HTTP server.
 import { attachWebSocketServer } from "./ws/server.js";
+import { securityMiddleware } from "./arcjet.js";
 
 // Create the Express application instance.
 const app = express();
@@ -27,6 +28,8 @@ app.get("/", (req, res) => {
   // Return a plain-text greeting from the application.
   return res.send("Hello from the Sportz server!");
 });
+
+app.use(securityMiddleware());
 
 // Mount match routes below the /matches URL prefix.
 app.use("/matches", matchRouter);

@@ -1,15 +1,17 @@
-// Import Node's HTTP server type so WebSocketServer is attached to the Express server.
-import type { Server as HttpServer } from "node:http";
+// Import Node HTTP types for the shared server and WebSocket upgrade request.
+import type { IncomingMessage, Server as HttpServer } from "node:http";
 // Import WebSocket classes and the server implementation from the ws package.
 import { WebSocket, WebSocketServer } from "ws";
+// Import Arcjet rules for protecting incoming WebSocket upgrade requests.
+import { wsArcjet } from "../arcjet.js";
 
 // Limit the number of open subscribers and the outbound bytes queued per socket.
 const MAX_WEB_SOCKET_CLIENTS = 100;
 const MAX_BUFFERED_BYTES = 1024 * 1024;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 
-// Add liveness state to each socket used by the heartbeat checks.
-type LiveSocket = WebSocket & { isAlive: boolean };
+// Track liveness and Arcjet approval for each connected socket.
+type LiveSocket = WebSocket & { isAlive: boolean; isAuthorized: boolean };
 
 // Send one JSON message only if the target client is currently open.
 function sendJson(socket: WebSocket, payload: unknown): void {
@@ -28,6 +30,10 @@ function sendJson(socket: WebSocket, payload: unknown): void {
 function broadcast(wss: WebSocketServer, payload: unknown): void {
   // Iterate through the server's set of connected clients.
   for (const client of wss.clients) {
+    // Keep sockets pending Arcjet approval out of all application broadcasts.
+    const socket = client as LiveSocket;
+    if (!socket.isAuthorized) continue;
+
     // Skip a client that is not ready for new messages.
     if (client.readyState !== WebSocket.OPEN) continue;
 
@@ -56,25 +62,57 @@ export function attachWebSocketServer(server: HttpServer) {
     maxPayload: 1024 * 1024,
   });
 
-  // Reject additional subscribers once the process-level connection limit is reached.
-  wss.on("connection", (socket: LiveSocket) => {
+  // Handle new connections and enforce a process-level subscriber limit.
+  wss.on("connection", async (socket: LiveSocket, req: IncomingMessage) => {
+    // Install the error handler before checks or awaits to prevent unhandled errors.
+    socket.on("error", (error) => {
+      console.error("WebSocket connection error:", error);
+    });
+
+    // Initialize heartbeat and authorization state before asynchronous protection.
+    socket.isAlive = true;
+    socket.isAuthorized = false;
+    socket.on("pong", () => {
+      socket.isAlive = true;
+    });
+
+    // Close excess connections before running security checks.
     if (wss.clients.size > MAX_WEB_SOCKET_CLIENTS) {
       socket.close(1013, "Server is at its WebSocket connection limit");
       return;
     }
 
-    // Mark the socket alive until a pong proves it responded to a heartbeat.
-    socket.isAlive = true;
-    // Reset liveness whenever the client responds to a ping.
-    socket.on("pong", () => {
-      socket.isAlive = true;
-    });
+    // Evaluate the HTTP upgrade request against WebSocket-specific Arcjet rules.
+    try {
+      const decision = await wsArcjet.protect(req);
+      // Treat Arcjet evaluation errors as server failures, not successful approvals.
+      if (decision.isErrored()) {
+        console.error("Arcjet returned an error for a WebSocket connection.");
+        socket.close(1011, "WebSocket security check failed");
+        return;
+      }
+
+      if (decision.isDenied()) {
+        // Close rate-limited connections with a retryable status code.
+        const code = decision.reason.isRateLimit() ? 1013 : 1008;
+        const reason = decision.reason.isRateLimit()
+          ? "Rate limit exceeded"
+          : "Access denied by Arcjet";
+        socket.close(code, reason);
+        return;
+      }
+    } catch (error) {
+      // Log Arcjet failures and reject the connection instead of bypassing protection.
+      console.error("WebSocket Arcjet error:", error);
+      socket.close(1011, "Server security error");
+      return;
+    }
+
+    // Authorize the socket only after Arcjet explicitly allows the request.
+    socket.isAuthorized = true;
 
     // Confirm the connection with a welcome message.
     sendJson(socket, { type: "welcome" });
-
-    // Log unexpected socket errors to the server console.
-    socket.on("error", console.error);
   });
 
   // Ping all open clients periodically and terminate those that missed the deadline.
@@ -105,6 +143,6 @@ export function attachWebSocketServer(server: HttpServer) {
     broadcast(wss, { type: "match_created", data: match });
   }
 
-  // Return only the API needed by route handlers and stop the server on close if needed.
+  // Expose the match-created broadcaster to HTTP route handlers.
   return { broadcastMatchCreated };
 }
