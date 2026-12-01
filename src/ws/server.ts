@@ -3,13 +3,25 @@ import type { Server as HttpServer } from "node:http";
 // Import WebSocket classes and the server implementation from the ws package.
 import { WebSocket, WebSocketServer } from "ws";
 
+// Limit the number of open subscribers and the outbound bytes queued per socket.
+const MAX_WEB_SOCKET_CLIENTS = 100;
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+
+// Add liveness state to each socket used by the heartbeat checks.
+type LiveSocket = WebSocket & { isAlive: boolean };
+
 // Send one JSON message only if the target client is currently open.
 function sendJson(socket: WebSocket, payload: unknown): void {
   // Avoid sending to sockets that are closing or closed.
   if (socket.readyState !== WebSocket.OPEN) return;
 
-  // Serialize the payload and send it over the WebSocket connection.
-  socket.send(JSON.stringify(payload));
+  // Catch serialization or socket send failures without stopping other clients.
+  try {
+    socket.send(JSON.stringify(payload));
+  } catch (error) {
+    console.error("WebSocket send failed:", error);
+  }
 }
 
 // Broadcast one JSON payload to every currently open client.
@@ -19,8 +31,19 @@ function broadcast(wss: WebSocketServer, payload: unknown): void {
     // Skip a client that is not ready for new messages.
     if (client.readyState !== WebSocket.OPEN) continue;
 
-    // Serialize and send the payload to this open client.
-    client.send(JSON.stringify(payload));
+    // Terminate a slow client instead of allowing its outbound queue to grow.
+    if (client.bufferedAmount > MAX_BUFFERED_BYTES) {
+      client.terminate();
+      continue;
+    }
+
+    // Catch send failures so one broken socket does not abort the broadcast.
+    try {
+      client.send(JSON.stringify(payload));
+    } catch (error) {
+      console.error("WebSocket broadcast failed:", error);
+      client.terminate();
+    }
   }
 }
 
@@ -33,13 +56,47 @@ export function attachWebSocketServer(server: HttpServer) {
     maxPayload: 1024 * 1024,
   });
 
-  // Handle each newly accepted WebSocket connection.
-  wss.on("connection", (socket) => {
+  // Reject additional subscribers once the process-level connection limit is reached.
+  wss.on("connection", (socket: LiveSocket) => {
+    if (wss.clients.size > MAX_WEB_SOCKET_CLIENTS) {
+      socket.close(1013, "Server is at its WebSocket connection limit");
+      return;
+    }
+
+    // Mark the socket alive until a pong proves it responded to a heartbeat.
+    socket.isAlive = true;
+    // Reset liveness whenever the client responds to a ping.
+    socket.on("pong", () => {
+      socket.isAlive = true;
+    });
+
     // Confirm the connection with a welcome message.
     sendJson(socket, { type: "welcome" });
 
     // Log unexpected socket errors to the server console.
     socket.on("error", console.error);
+  });
+
+  // Ping all open clients periodically and terminate those that missed the deadline.
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      const socket = client as LiveSocket;
+
+      // A socket that missed the previous pong deadline is no longer healthy.
+      if (!socket.isAlive) {
+        socket.terminate();
+        continue;
+      }
+
+      // Mark it unresponsive until it answers the next ping.
+      socket.isAlive = false;
+      socket.ping();
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+
+  // Do not leave the heartbeat timer running after the WebSocket server closes.
+  wss.on("close", () => {
+    clearInterval(heartbeat);
   });
 
   // Broadcast an inserted match to all currently connected clients.

@@ -97,8 +97,13 @@ matchRouter.post("/", async (req, res) => {
       throw new Error("Match insert returned no row.");
     }
     
-    if (res.app.locals.broadcastMatchCreated){
+    // Broadcast best-effort; a WebSocket failure must not turn a saved insert into an HTTP 500.
+    try {
+      if (res.app.locals.broadcastMatchCreated) {
         res.app.locals.broadcastMatchCreated(createdMatch);
+      }
+    } catch (error) {
+      console.error("Failed to broadcast created match:", error);
     }
     // Return the newly created match with the HTTP 201 Created status.
     return res.status(201).json({ data: createdMatch });
